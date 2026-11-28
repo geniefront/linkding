@@ -1,0 +1,222 @@
+diff --git a/bookmarks/services/import_preview.py b/bookmarks/services/import_preview.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c421ba56e4cdde8d0908c79f253c0c3e8c41a775
+--- /dev/null
++++ b/bookmarks/services/import_preview.py
+@@ -0,0 +1,62 @@
++from dataclasses import dataclass
++
++from django.contrib.auth.models import User
++from django.core.exceptions import ValidationError
++from django.core.validators import URLValidator
++from django.db.models import Q
++
++from bookmarks.models import Bookmark
++from bookmarks.services.parser import parse
++from bookmarks.utils import normalize_url
++
++MAX_PREVIEW_BYTES = 256 * 1024
++MAX_PREVIEW_ITEMS = 500
++validate_url = URLValidator(schemes=["http", "https"])
++
++
++@dataclass(frozen=True)
++class PreviewRow:
++    index: int
++    title: str
++    url: str
++    normalized_url: str
++    status: str
++
++
++def preview_netscape(html: str, user: User) -> list[PreviewRow]:
++    candidates = parse(html)
++    if len(candidates) > MAX_PREVIEW_ITEMS:
++        raise ValueError("The import preview supports up to 500 bookmarks.")
++
++    existing = set()
++    for normalized, url in (
++        Bookmark.objects.filter(owner=user)
++        .filter(
++            Q(url_normalized__in=[item.href_normalized for item in candidates])
++            | Q(url_normalized="", url__in=[item.href for item in candidates])
++        )
++        .values_list("url_normalized", "url")
++    ):
++        existing.add(normalized or normalize_url(url))
++
++    seen = set()
++    rows = []
++    for index, item in enumerate(candidates):
++        try:
++            validate_url(item.href or "")
++            if not item.href_normalized or len(item.href) > 2048:
++                raise ValidationError("Invalid bookmark URL")
++        except ValidationError:
++            status = "Invalid URL"
++        else:
++            if item.href_normalized in existing:
++                status = "Already saved"
++            elif item.href_normalized in seen:
++                status = "Duplicate in file"
++            else:
++                status = "New"
++            seen.add(item.href_normalized)
++        rows.append(
++            PreviewRow(index, item.title, item.href, item.href_normalized, status)
++        )
++    return rows
+diff --git a/bookmarks/templates/settings/general.html b/bookmarks/templates/settings/general.html
+index 36a2ef55eb0696db13f260fcc7d6bab2304030bf..97b7606ec5195ff805f4ecd535c6aa51425766a9 100644
+--- a/bookmarks/templates/settings/general.html
++++ b/bookmarks/templates/settings/general.html
+@@ -291,7 +291,8 @@ reddit.com/r/Music music reddit</pre>
+       </p>
+       <form method="post"
+             enctype="multipart/form-data"
+-            action="{% url 'linkding:settings.import' %}">
++            action="{% url 'linkding:settings.import' %}"
++            data-turbo="false">
+         {% csrf_token %}
+         <div class="form-group">
+           <label for="import_map_private_flag" class="form-checkbox">
+@@ -312,6 +313,7 @@ reddit.com/r/Music music reddit</pre>
+           <div class="input-group width-75 width-md-100">
+             <input class="form-input" type="file" name="import_file">
+             <input type="submit" class="input-group-btn btn btn-primary" value="Upload">
++            <button type="submit" class="input-group-btn btn" name="mode" value="preview">Preview</button>
+           </div>
+         </div>
+       </form>
+diff --git a/bookmarks/templates/settings/import_preview.html b/bookmarks/templates/settings/import_preview.html
+new file mode 100644
+index 0000000000000000000000000000000000000000..1a60a2bcd6b6905474ce788569b07f84bc13db65
+--- /dev/null
++++ b/bookmarks/templates/settings/import_preview.html
+@@ -0,0 +1,35 @@
++{% extends "shared/layout.html" %}
++{% block head %}
++  {% with page_title="Import preview - Linkding" %}{{ block.super }}{% endwith %}
++{% endblock %}
++{% block content %}
++  <main class="settings-page" aria-labelledby="preview-heading">
++    <h1 id="preview-heading">Bookmark import preview</h1>
++    {% if error %}
++      <div class="toast toast-error" role="alert">{{ error }}</div>
++    {% else %}
++      <p>{{ rows|length }} bookmarks found.</p>
++      <table class="table">
++        <thead>
++          <tr>
++            <th scope="col">Title</th>
++            <th scope="col">URL</th>
++            <th scope="col">Status</th>
++          </tr>
++        </thead>
++        <tbody>
++          {% for row in rows %}
++            <tr>
++              <td>{{ row.title }}</td>
++              <td>{{ row.url }}</td>
++              <td>{{ row.status }}</td>
++            </tr>
++          {% endfor %}
++        </tbody>
++      </table>
++    {% endif %}
++    <p>
++      <a href="{% url 'linkding:settings.general' %}#import-heading">Back to import</a>
++    </p>
++  </main>
++{% endblock %}
+diff --git a/bookmarks/tests/test_import_preview.py b/bookmarks/tests/test_import_preview.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..23af0866bd2c8bf861c21737e01c9720334791e6
+--- /dev/null
++++ b/bookmarks/tests/test_import_preview.py
+@@ -0,0 +1,46 @@
++from django.contrib.auth.models import User
++from django.core.files.uploadedfile import SimpleUploadedFile
++from django.test import TestCase
++from django.urls import reverse
++from django.utils import timezone
++
++from bookmarks.models import Bookmark, Tag
++
++BOOKMARKS = b"""<!DOCTYPE NETSCAPE-Bookmark-file-1>
++<DL><p>
++<DT><A HREF="https://example.com/existing">Already here</A>
++<DT><A HREF="https://example.com/new/" TAGS="shared-tag">Workshop New</A>
++<DT><A HREF="https://example.com/new">Duplicate</A>
++<DT><A HREF="https://example.com/later" TAGS="not-selected">Try Later</A>
++<DT><A HREF="bad-link">Malformed</A>
++</DL><p>
++"""
++
++
++class ImportPreviewTest(TestCase):
++    def setUp(self):
++        self.user = User.objects.create_user("operator", password="local-pass")
++        now = timezone.now()
++        Bookmark.objects.create(
++            owner=self.user, url="https://example.com/existing",
++            title="Existing title", date_added=now, date_modified=now,
++        )
++        self.client.force_login(self.user)
++        self.url = reverse("linkding:settings.import")
++
++    def preview(self):
++        return self.client.post(
++            self.url,
++            {"mode": "preview", "import_file": SimpleUploadedFile("bookmarks.html", BOOKMARKS)},
++        )
++
++    def test_preview_classifies_rows_without_writing_bookmarks_or_tags(self):
++        response = self.preview()
++        self.assertEqual(response.status_code, 200)
++        self.assertEqual(
++            [row.status for row in response.context["rows"]],
++            ["Already saved", "New", "Duplicate in file", "New", "Invalid URL"],
++        )
++        self.assertContains(response, "Bookmark import preview")
++        self.assertEqual(Bookmark.objects.count(), 1)
++        self.assertFalse(Tag.objects.exists())
+diff --git a/bookmarks/views/settings.py b/bookmarks/views/settings.py
+index b6cefee2637916b023ab7d17d520dd192c9c6933..ac7d72ce1ca4a6893302404d931f08dc9df0345a 100644
+--- a/bookmarks/views/settings.py
++++ b/bookmarks/views/settings.py
+@@ -20,7 +20,7 @@ from bookmarks.models import (
+     FeedToken,
+     GlobalSettings,
+ )
+-from bookmarks.services import exporter, importer, tasks
++from bookmarks.services import exporter, import_preview, importer, tasks
+ from bookmarks.type_defs import HttpRequest
+ from bookmarks.utils import app_version
+ from bookmarks.views import access
+@@ -239,9 +239,25 @@ def delete_api_token(request):
+     return HttpResponseRedirect(reverse("linkding:settings.integrations"))
+ 
+ 
++def _bookmark_import_preview(request: HttpRequest, import_file):
++    template = "settings/import_preview.html"
++    if import_file is None:
++        return render(request, template, {"error": "Select a bookmark HTML file."}, status=400)
++    if import_file.size > import_preview.MAX_PREVIEW_BYTES:
++        return render(request, template, {"error": "Preview files must be 256 KiB or smaller."}, status=400)
++    try:
++        html = import_file.read().decode("utf-8-sig")
++        rows = import_preview.preview_netscape(html, request.user)
++    except (UnicodeError, ValueError):
++        return render(request, template, {"error": "Choose a UTF-8 bookmark file with up to 500 entries."}, status=400)
++    return render(request, template, {"rows": rows})
++
++
+ @login_required
+ def bookmark_import(request: HttpRequest):
+     import_file = request.FILES.get("import_file")
++    if request.POST.get("mode") == "preview":
++        return _bookmark_import_preview(request, import_file)
+     import_options = importer.ImportOptions(
+         map_private_flag=request.POST.get("map_private_flag") == "on"
+     )

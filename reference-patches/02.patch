@@ -1,0 +1,223 @@
+diff --git a/bookmarks/services/importer.py b/bookmarks/services/importer.py
+index 5d4d8511257eb669774d24449593e9a9a356f42a..600c8a218b4210604a215f2bff27008727681a5d 100644
+--- a/bookmarks/services/importer.py
++++ b/bookmarks/services/importer.py
+@@ -57,7 +57,11 @@ class TagCache:
+ 
+ 
+ def import_netscape_html(
+-    html: str, user: User, options: ImportOptions | None = None
++    html: str,
++    user: User,
++    options: ImportOptions | None = None,
++    *,
++    selected_urls: set[str] | None = None,
+ ) -> ImportResult:
+     if options is None:
+         options = ImportOptions()
+@@ -73,6 +77,21 @@ def import_netscape_html(
+     parse_end = timezone.now()
+     logger.debug(f"Parse duration: {parse_end - import_start}")
+ 
++    if selected_urls is not None:
++        existing = set(
++            Bookmark.objects.filter(owner=user, url_normalized__in=selected_urls)
++            .values_list("url_normalized", flat=True)
++        )
++        available = selected_urls - existing
++        chosen = []
++        for item in netscape_bookmarks:
++            if item.href_normalized in available:
++                chosen.append(item)
++                available.remove(item.href_normalized)
++        netscape_bookmarks = chosen
++        if not netscape_bookmarks:
++            return result
++
+     # Create and cache all tags beforehand
+     _create_missing_tags(netscape_bookmarks, user)
+     tag_cache = TagCache(user)
+@@ -80,7 +99,7 @@ def import_netscape_html(
+     # Split bookmarks to import into batches, to keep memory usage for bulk operations manageable
+     batches = _get_batches(netscape_bookmarks, 200)
+     for batch in batches:
+-        _import_batch(batch, user, options, tag_cache, result)
++        _import_batch(batch, user, options, tag_cache, result, skip_existing=selected_urls is not None)
+ 
+     # Load favicons for newly imported bookmarks
+     tasks.schedule_bookmarks_without_favicons(user)
+@@ -136,6 +155,8 @@ def _import_batch(
+     options: ImportOptions,
+     tag_cache: TagCache,
+     result: ImportResult,
++    *,
++    skip_existing: bool = False,
+ ):
+     # Query existing bookmarks
+     normalized_batch_urls = [
+@@ -173,6 +194,8 @@ def _import_batch(
+                 ),
+                 None,
+             )
++            if bookmark and skip_existing:
++                continue
+             if not bookmark:
+                 bookmark = Bookmark(owner=user)
+                 is_update = False
+diff --git a/bookmarks/templates/settings/import_preview.html b/bookmarks/templates/settings/import_preview.html
+index 1a60a2bcd6b6905474ce788569b07f84bc13db65..7505d4c71794b8f478a5cd35336bb031ad5790b7 100644
+--- a/bookmarks/templates/settings/import_preview.html
++++ b/bookmarks/templates/settings/import_preview.html
+@@ -8,10 +8,15 @@
+     {% if error %}
+       <div class="toast toast-error" role="alert">{{ error }}</div>
+     {% else %}
+-      <p>{{ rows|length }} bookmarks found.</p>
++      <p>{{ rows|length }} bookmarks found. Select the new bookmarks to import.</p>
++      <form method="post" action="{% url 'linkding:settings.import' %}" data-turbo="false">
++        {% csrf_token %}
++        <input type="hidden" name="mode" value="apply-preview">
++        <input type="hidden" name="preview_token" value="{{ preview_token }}">
+       <table class="table">
+         <thead>
+           <tr>
++            <th scope="col">Import</th>
+             <th scope="col">Title</th>
+             <th scope="col">URL</th>
+             <th scope="col">Status</th>
+@@ -20,6 +25,11 @@
+         <tbody>
+           {% for row in rows %}
+             <tr>
++              <td>
++                {% if row.status == "New" %}
++                  <input type="checkbox" name="selected" value="{{ row.index }}" aria-label="Import {{ row.title }}">
++                {% endif %}
++              </td>
+               <td>{{ row.title }}</td>
+               <td>{{ row.url }}</td>
+               <td>{{ row.status }}</td>
+@@ -27,6 +37,8 @@
+           {% endfor %}
+         </tbody>
+       </table>
++        <button type="submit" class="btn btn-primary mt-2">Import selected</button>
++      </form>
+     {% endif %}
+     <p>
+       <a href="{% url 'linkding:settings.general' %}#import-heading">Back to import</a>
+diff --git a/bookmarks/tests/test_import_preview.py b/bookmarks/tests/test_import_preview.py
+index 23af0866bd2c8bf861c21737e01c9720334791e6..e74b25fff3b6c04c37839b8dd2cb81db90df8d69 100644
+--- a/bookmarks/tests/test_import_preview.py
++++ b/bookmarks/tests/test_import_preview.py
+@@ -1,3 +1,5 @@
++from unittest.mock import patch
++
+ from django.contrib.auth.models import User
+ from django.core.files.uploadedfile import SimpleUploadedFile
+ from django.test import TestCase
+@@ -44,3 +46,29 @@ class ImportPreviewTest(TestCase):
+         self.assertContains(response, "Bookmark import preview")
+         self.assertEqual(Bookmark.objects.count(), 1)
+         self.assertFalse(Tag.objects.exists())
++
++    @patch("bookmarks.services.importer.tasks.schedule_bookmarks_without_favicons")
++    @patch("bookmarks.services.importer.tasks.schedule_bookmarks_without_previews")
++    def test_apply_only_selected_rows_and_replay_without_changes(self, mock_previews, mock_favicons):
++        token = self.preview().context["preview_token"]
++        payload = {"mode": "apply-preview", "preview_token": token, "selected": ["0", "1", "2"]}
++        for _ in range(2):
++            response = self.client.post(self.url, payload)
++            self.assertEqual(response.status_code, 302)
++        self.assertEqual(Bookmark.objects.count(), 2)
++        self.assertEqual(Bookmark.objects.get(url="https://example.com/existing").title, "Existing title")
++        selected = Bookmark.objects.get(owner=self.user, url="https://example.com/new/")
++        self.assertEqual(selected.title, "Workshop New")
++        self.assertEqual(list(Tag.objects.values_list("name", flat=True)), ["shared-tag"])
++        mock_previews.assert_called_once()
++        mock_favicons.assert_called_once()
++
++    def test_preview_token_is_bound_to_uploading_user(self):
++        token = self.preview().context["preview_token"]
++        other = User.objects.create_user("another-user", password="local-pass")
++        self.client.force_login(other)
++        response = self.client.post(
++            self.url, {"mode": "apply-preview", "preview_token": token, "selected": ["1"]}
++        )
++        self.assertEqual(response.status_code, 400)
++        self.assertFalse(Bookmark.objects.filter(owner=other).exists())
+diff --git a/bookmarks/views/settings.py b/bookmarks/views/settings.py
+index ac7d72ce1ca4a6893302404d931f08dc9df0345a..0a5dab7d497c904c16ea884d399ae72cf47f2161 100644
+--- a/bookmarks/views/settings.py
++++ b/bookmarks/views/settings.py
+@@ -6,7 +6,9 @@ import requests  # noqa: TID251 - fetches the fixed GitHub releases URL, not use
+ from django.conf import settings as django_settings
+ from django.contrib import messages
+ from django.contrib.auth.decorators import login_required
++from django.core import signing
+ from django.core.exceptions import PermissionDenied
++from django.db import transaction
+ from django.db.models import prefetch_related_objects
+ from django.http import HttpResponse, HttpResponseRedirect
+ from django.shortcuts import render
+@@ -250,7 +252,50 @@ def _bookmark_import_preview(request: HttpRequest, import_file):
+         rows = import_preview.preview_netscape(html, request.user)
+     except (UnicodeError, ValueError):
+         return render(request, template, {"error": "Choose a UTF-8 bookmark file with up to 500 entries."}, status=400)
+-    return render(request, template, {"rows": rows})
++    token = signing.dumps(
++        {"html": html, "owner": request.user.pk,
++         "map_private_flag": request.POST.get("map_private_flag") == "on"},
++        salt="bookmark-import-preview",
++        compress=True,
++    )
++    return render(request, template, {"rows": rows, "preview_token": token})
++
++
++def _apply_bookmark_import_preview(request: HttpRequest):
++    template = "settings/import_preview.html"
++    try:
++        payload = signing.loads(
++            request.POST.get("preview_token", ""), salt="bookmark-import-preview", max_age=900
++        )
++        if payload["owner"] != request.user.pk:
++            raise signing.BadSignature("Preview belongs to another account.")
++    except signing.BadSignature:
++        return render(request, template, {"error": "This preview expired. Upload the file again."}, status=400)
++
++    selected_ids = set(request.POST.getlist("selected"))
++    if not selected_ids:
++        return render(request, template, {"error": "Select at least one new bookmark."}, status=400)
++
++    with transaction.atomic():
++        rows = import_preview.preview_netscape(payload["html"], request.user)
++        eligible = {
++            row.normalized_url
++            for row in rows
++            if row.status == "New" and str(row.index) in selected_ids
++        }
++        if eligible:
++            result = importer.import_netscape_html(
++                payload["html"],
++                request.user,
++                importer.ImportOptions(map_private_flag=payload["map_private_flag"]),
++                selected_urls=eligible,
++            )
++            count = result.success
++        else:
++            count = 0
++
++    messages.success(request, f"Imported {count} new bookmark(s).", "settings_success_message")
++    return HttpResponseRedirect(reverse("linkding:settings.general"))
+ 
+ 
+ @login_required
+@@ -258,6 +303,8 @@ def bookmark_import(request: HttpRequest):
+     import_file = request.FILES.get("import_file")
+     if request.POST.get("mode") == "preview":
+         return _bookmark_import_preview(request, import_file)
++    if request.POST.get("mode") == "apply-preview":
++        return _apply_bookmark_import_preview(request)
+     import_options = importer.ImportOptions(
+         map_private_flag=request.POST.get("map_private_flag") == "on"
+     )
