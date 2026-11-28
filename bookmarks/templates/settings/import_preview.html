@@ -1,0 +1,35 @@
+{% extends "shared/layout.html" %}
+{% block head %}
+{% with page_title="import preview - Linkding" %}{{ block.super }}{% endwith %}
+{% endblock %}
+{% block content %}
+<main class="settings-page" aria-labelledby="preview-head">
+    <h1 id="preview-head">Bookmark import preview</h1>
+    {% if error %}
+    <div class="toast toast-error" role="alert">{{ error }}</div>
+    {% else %}
+    <p>{{ rows|length }} bookmarks found.</p>
+    <table class="table">
+        <thead>
+            <tr>
+                <th scope="col">Title</th>
+                <th scope="col">URL</th>
+                <th scope="col">Status</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in rows %}
+            <tr>
+                <td>{{ row.title }}</td>
+                <td>{{ row.url }}</td>
+                <td>{{ row.status }}</td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+    {% endif %}
+    <p>
+        <a href="{% url 'linkding:settings.general' %}#import-heading">Back to import</a>
+    </p>
+</main>
+{% endblock %}

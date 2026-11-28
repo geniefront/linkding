@@ -20,7 +20,7 @@ from bookmarks.models import (
     FeedToken,
     GlobalSettings,
 )
-from bookmarks.services import exporter, importer, tasks
+from bookmarks.services import exporter, import_preview, importer, tasks
 from bookmarks.type_defs import HttpRequest
 from bookmarks.utils import app_version
 from bookmarks.views import access
@@ -43,7 +43,8 @@ def general(request: HttpRequest, status=200, context_overrides=None):
     profile_form = UserProfileForm(instance=request.user_profile)
     global_settings_form = None
     if request.user.is_superuser:
-        global_settings_form = GlobalSettingsForm(instance=GlobalSettings.get())
+        global_settings_form = GlobalSettingsForm(
+            instance=GlobalSettings.get())
 
     if context_overrides is None:
         context_overrides = {}
@@ -106,7 +107,8 @@ def update_profile(request: HttpRequest):
     form = UserProfileForm(request.POST, instance=profile)
     if form.is_valid():
         form.save()
-        messages.success(request, "Profile updated", "settings_success_message")
+        messages.success(request, "Profile updated",
+                         "settings_success_message")
         # Load missing favicons if the feature was just enabled
         if profile.enable_favicons and not favicons_were_enabled:
             tasks.schedule_bookmarks_without_favicons(request.user)
@@ -166,9 +168,11 @@ def get_ttl_hash(seconds=3600):
 
 @login_required
 def integrations(request):
-    application_url = request.build_absolute_uri(reverse("linkding:bookmarks.new"))
+    application_url = request.build_absolute_uri(
+        reverse("linkding:bookmarks.new"))
 
-    api_tokens = ApiToken.objects.filter(user=request.user).order_by("-created")
+    api_tokens = ApiToken.objects.filter(
+        user=request.user).order_by("-created")
     api_token_key = request.session.pop("api_token_key", None)
     api_token_name = request.session.pop("api_token_name", None)
     api_success_message = _find_message_with_tag(
@@ -239,9 +243,25 @@ def delete_api_token(request):
     return HttpResponseRedirect(reverse("linkding:settings.integrations"))
 
 
+def _bookmark_import_preview(request: HttpRequest, import_file):
+    template = "settings/import_preview.html"
+    if import_file is None:
+        return render(request, template, {"error": "Select a bookmark HTML file."}, status=400)
+    if import_file.size > import_preview.MAX_PREVIEW_BYTES:
+        return render(request, template, {"error": "Preview files must be smaller than 256 KB."}, status=400)
+    try:
+        html = import_file.read().decode("utf-8-sig")
+        rows = import_preview.preview_netscape(html, request.user)
+    except (UnicodeError, ValueError):
+        return render(request, template, {"error": "Choose a UTF-8 bookmark file wit up to 500 entries."}, status=400)
+    return render(request, template, {"rows": rows})
+
+
 @login_required
 def bookmark_import(request: HttpRequest):
     import_file = request.FILES.get("import_file")
+    if request.POST.get("mode") == "preview":
+        return _bookmark_import_preview(request, import_file)
     import_options = importer.ImportOptions(
         map_private_flag=request.POST.get("map_private_flag") == "on"
     )
@@ -254,8 +274,10 @@ def bookmark_import(request: HttpRequest):
 
     try:
         content = import_file.read().decode()
-        result = importer.import_netscape_html(content, request.user, import_options)
-        success_msg = str(result.success) + " bookmarks were successfully imported."
+        result = importer.import_netscape_html(
+            content, request.user, import_options)
+        success_msg = str(result.success) + \
+            " bookmarks were successfully imported."
         messages.success(request, success_msg, "settings_success_message")
         if result.failed > 0:
             err_msg = (
